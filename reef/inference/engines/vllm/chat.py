@@ -258,56 +258,70 @@ class IncrementalTokenDecoder:
         self.prefix_text = ""
 
     def push(self, new_ids: Sequence[int]) -> str:
-        """Append ``new_ids`` and return the newly completed text delta."""
+        """Append ``new_ids`` and return the newly completed text delta. It waits for ``lock``."""
+        with self.lock:
+            return self.push_locked(new_ids)
+
+    def push_now(self, new_ids: Sequence[int]) -> str | None:
+        """As ``push`` when no other thread holds ``lock``. Otherwise return None and change nothing: the caller
+        does not wait."""
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
+            return self.push_locked(new_ids)
+        finally:
+            self.lock.release()
+
+    def push_locked(self, new_ids: Sequence[int]) -> str:
+        """``push`` for a caller that holds ``lock``."""
         if not new_ids:
             return ""
         self.token_ids.extend(new_ids)
-        with self.lock:
-            if self.anchor_id is None:
-                decode_ids = self.token_ids[self.prefix_offset :]
-            else:
-                decode_ids = [self.anchor_id, *self.token_ids[self.tail_offset :]]
-            window = self.tokenizer.decode(decode_ids, skip_special_tokens=True)
-            if window.endswith("\ufffd") or not window.startswith(self.prefix_text):
-                return ""
-            delta = window[len(self.prefix_text) :]
-            last_index = len(self.token_ids) - 1
-            if self.anchor_id is None or last_index > self.prefix_offset:
-                anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=True)
-                if anchor.strip() and "\ufffd" not in anchor:
-                    self.prefix_offset = last_index
-                    self.tail_offset = last_index + 1
-                    self.anchor_id = self.token_ids[last_index]
-                    self.anchor_text = anchor
-                    self.prefix_text = anchor
-                    return delta
-            self.prefix_text = window
-            if len(self.token_ids) - self.tail_offset > MAX_DECODE_WINDOW_TOKENS:
-                base = len(self.token_ids) - (MAX_DECODE_WINDOW_TOKENS // 2)
-                for new_tail in range(max(self.tail_offset + 1, base), min(len(self.token_ids), base + 8)):
-                    if self.anchor_id is None:
-                        if new_tail <= self.prefix_offset:
-                            continue
-                        candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
-                        # An empty window, such as a run of bare leading spaces, trims to an empty suffix.
-                        if (candidate or not window) and "\ufffd" not in candidate and window.endswith(candidate):
-                            self.prefix_offset = new_tail
-                            self.tail_offset = new_tail
-                            self.prefix_text = candidate
-                            break
-                    else:
-                        candidate = self.tokenizer.decode(
-                            [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=True
-                        )
-                        tail_text = candidate[len(self.anchor_text) :]
-                        if (
-                            "\ufffd" not in candidate
-                            and candidate.startswith(self.anchor_text)
-                            and window.endswith(tail_text)
-                        ):
-                            self.tail_offset = new_tail
-                            self.prefix_text = candidate
-                            break
+        if self.anchor_id is None:
+            decode_ids = self.token_ids[self.prefix_offset :]
+        else:
+            decode_ids = [self.anchor_id, *self.token_ids[self.tail_offset :]]
+        window = self.tokenizer.decode(decode_ids, skip_special_tokens=True)
+        if window.endswith("\ufffd") or not window.startswith(self.prefix_text):
+            return ""
+        delta = window[len(self.prefix_text) :]
+        last_index = len(self.token_ids) - 1
+        if self.anchor_id is None or last_index > self.prefix_offset:
+            anchor = self.tokenizer.decode(self.token_ids[last_index:], skip_special_tokens=True)
+            if anchor.strip() and "\ufffd" not in anchor:
+                self.prefix_offset = last_index
+                self.tail_offset = last_index + 1
+                self.anchor_id = self.token_ids[last_index]
+                self.anchor_text = anchor
+                self.prefix_text = anchor
+                return delta
+        self.prefix_text = window
+        if len(self.token_ids) - self.tail_offset > MAX_DECODE_WINDOW_TOKENS:
+            base = len(self.token_ids) - (MAX_DECODE_WINDOW_TOKENS // 2)
+            for new_tail in range(max(self.tail_offset + 1, base), min(len(self.token_ids), base + 8)):
+                if self.anchor_id is None:
+                    if new_tail <= self.prefix_offset:
+                        continue
+                    candidate = self.tokenizer.decode(self.token_ids[new_tail:], skip_special_tokens=True)
+                    # An empty window, such as a run of bare leading spaces, trims to an empty suffix.
+                    if (candidate or not window) and "\ufffd" not in candidate and window.endswith(candidate):
+                        self.prefix_offset = new_tail
+                        self.tail_offset = new_tail
+                        self.prefix_text = candidate
+                        break
+                else:
+                    candidate = self.tokenizer.decode(
+                        [self.anchor_id, *self.token_ids[new_tail:]], skip_special_tokens=True
+                    )
+                    tail_text = candidate[len(self.anchor_text) :]
+                    if (
+                        "\ufffd" not in candidate
+                        and candidate.startswith(self.anchor_text)
+                        and window.endswith(tail_text)
+                    ):
+                        self.tail_offset = new_tail
+                        self.prefix_text = candidate
+                        break
         return delta
 
 
@@ -522,7 +536,13 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
                 yield frame
             async for native_event in sse_json_events(upstream.chunks):
                 new_ids, new_logprobs = capture.accept(native_event)
-                if new_ids:
+                # The decode of one event reads at most ``MAX_DECODE_WINDOW_TOKENS`` tokens a few times, which costs
+                # less than the hand of the event to a thread and back. So it runs here while no other stream
+                # decodes, and never waits here: a thread waits for the tokenizer, and reads the log probabilities.
+                now = None if wants_logprobs or not new_ids else decoder.push_now(new_ids)
+                if now is not None:
+                    delta, decoded_logprobs = now, None
+                elif new_ids:
                     delta, decoded_logprobs = await asyncio.to_thread(decode_step, new_ids, new_logprobs)
                 else:
                     delta, decoded_logprobs = "", None

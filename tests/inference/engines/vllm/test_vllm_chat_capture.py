@@ -1111,6 +1111,17 @@ def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> No
     assert byte_out == (" " * 200) + "ok"
     assert byte_tokenizer.max_len <= 1 + MAX_DECODE_WINDOW_TOKENS
 
+    # ``push_now`` is ``push`` while the lock is free, and changes nothing while another thread holds it.
+    lock = threading.Lock()
+    waiting, pushed = IncrementalTokenDecoder(TrackingByteTokenizer(), lock), IncrementalTokenDecoder(
+        TrackingByteTokenizer(), threading.Lock()
+    )
+    for token in b"a \xe2\x82\xac b":
+        with lock:
+            assert waiting.push_now([token]) is None
+        assert waiting.push_now([token]) == pushed.push([token])
+    assert waiting.token_ids == pushed.token_ids == list(b"a \xe2\x82\xac b")
+
     utf8_tokenizer = TrackingByteTokenizer()
     utf8_decoder = IncrementalTokenDecoder(utf8_tokenizer, threading.Lock())
     utf8_text = "\u0800" * 1000
@@ -1120,9 +1131,13 @@ def test_incremental_token_decoder_bounds_window_on_long_whitespace_runs() -> No
 
 
 @pytest.mark.unit
-def test_vllm_inference_stream_runs_tokenizer_and_chat_call_off_event_loop(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("tokenizer_is", ["free", "held", "free, with log probabilities"])
+def test_vllm_inference_stream_renders_off_the_event_loop_and_never_waits_there_for_the_tokenizer(
+    monkeypatch: pytest.MonkeyPatch, tokenizer_is: str
 ) -> None:
+    """The chat call, which renders the prompt, runs in a thread. The decode of one event is short and bounded
+    (``MAX_DECODE_WINDOW_TOKENS``), so it runs on the event loop while no other thread holds the tokenizer. While one
+    does, and for the log probabilities of a call that asks for them, a thread does the work and the loop goes on."""
     loop_threads: set[int] = set()
     decode_threads: set[int] = set()
     call_threads: set[int] = set()
@@ -1170,18 +1185,40 @@ def test_vllm_inference_stream_runs_tokenizer_and_chat_call_off_event_loop(
     async def run() -> None:
         loop_threads.add(threading.get_ident())
         backend = VLLMInferenceHandler("http://127.0.0.1:1", model_path="model", tokenizer=ThreadRecordingTokenizer())
-        stream = await backend.inference_stream(
-            live_artifact(),
-            "/v1/chat/completions",
-            {"model": "served-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2},
-        )
-        async for _ in stream.chunks:
-            pass
+        body = {"model": "served-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}
+        if tokenizer_is == "free, with log probabilities":
+            body["logprobs"] = True
+        stream = await backend.inference_stream(live_artifact(), "/v1/chat/completions", body)
+
+        async def read() -> None:
+            async for _ in stream.chunks:
+                pass
+
+        if tokenizer_is == "held":
+            # Nothing before the first event waits for the tokenizer, so the event finds it held.
+            monkeypatch.setattr(backend, "reasoning_is_pre_opened", lambda prompt_ids: False)
+            backend.decoding_lock.acquire()
+            reading = asyncio.create_task(read())
+            try:
+                # The loop runs while the stream waits for the tokenizer.
+                for _ in range(20):
+                    await asyncio.sleep(0.01)
+                assert not reading.done() and not decode_threads
+            finally:
+                backend.decoding_lock.release()
+            await reading
+        else:
+            await read()
         assert stream.record_response is not None
 
     asyncio.run(run())
     assert call_threads and call_threads.isdisjoint(loop_threads)
-    assert decode_threads and decode_threads.isdisjoint(loop_threads)
+    assert decode_threads
+    if tokenizer_is == "free":
+        # The final response is put together in a thread, which decodes too.
+        assert decode_threads & loop_threads
+    else:
+        assert decode_threads.isdisjoint(loop_threads)
 
 
 @pytest.mark.unit
